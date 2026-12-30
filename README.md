@@ -186,3 +186,6 @@ extension reads completed turns through Codex's read-only app-server API, includ
 background panes. Commentary and partial answers are excluded. Failed and interrupted turns have
 no final response. JSON reports `source: "native-api"` and `fidelity: "semantic"`. Text over 1 MiB
 is returned with `truncated: true` and `complete: false`.
+
+The extension includes the IDs of rozi requests it finds in the completed turn's user messages,
+including follow-ups sent while Codex was working. Older rozi versions ignore these receipts.

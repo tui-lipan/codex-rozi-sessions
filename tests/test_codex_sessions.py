@@ -1027,7 +1027,11 @@ class AppServerTests(unittest.TestCase):
                 if params.get("cursor") is None:
                     result = {"data": [{"turnId": "turn-42", "item": {"type": "agentMessage", "phase": "commentary", "text": "progress"}}], "nextCursor": "next"}
                 else:
-                    result = {"data": [{"turnId": "turn-42", "item": {"type": "agentMessage", "phase": "final_answer", "text": message}}]}
+                    result = {"data": [{"turnId": "turn-42", "item": {"type": "agentMessage", "phase": "final_answer", "text": message}},
+                                       {"turnId": "turn-42", "item": {"type": "userMessage", "content": [
+                                           {"type": "text", "text": "Request rq_a1b2c3 for rozi:codex-2, following rq_000001:\n\nCheck it"}]}},
+                                       {"turnId": "turn-42", "item": {"type": "userMessage", "content": [
+                                           {"type": "text", "text": "Message for rozi:codex-2 (no reply needed) rq_222222\n\nmentions rq_123456"}]}}]}
             else:
                 self.fail(method)
             daemon.send({"id": request["id"], "result": result})
@@ -1042,6 +1046,7 @@ class AppServerTests(unittest.TestCase):
             self.assertEqual(len(daemon.requests), requests + 1, "known turns do not re-read message bodies")
         self.assertEqual(response["text"], message)
         self.assertEqual(response["turn_id"], "turn-42")
+        self.assertEqual(response["read_requests"], ["rq_a1b2c3", "rq_222222"])
         self.assertEqual(response["source"], "native-api")
         self.assertTrue(response["complete"])
 
