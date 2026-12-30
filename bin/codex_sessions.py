@@ -8,9 +8,14 @@ worktree. rozi sees the client as one pane. This service asks the daemon which t
 publishes one row per thread into the pane with the directory it works in, and answers a row
 activation by switching the client to that thread through Codex's own `/resume` command.
 
+A client that does not use the background server runs its threads itself, and nothing outside it can
+list them. For such a pane the service only tells rozi which conversation it shows, from the thread
+ID in its title, so that a restored session reopens it.
+
 Everything goes through public interfaces: `codex app-server daemon version`, the app-server
-protocol's `thread/loaded/list` and `thread/read`, and rozi's `list-panes`, `capture-pane`,
-`send-text`, `send-keys`, `notify`, `publish`, and `agents list --all`.
+protocol's `thread/loaded/list`, `thread/read` and `thread/list`, and rozi's `list-panes`,
+`capture-pane`, `send-text`, `send-keys`, `notify`, `publish`, `agents list --all`, and
+`agents report`.
 """
 
 from __future__ import annotations
@@ -34,7 +39,7 @@ from typing import Any, Callable
 
 ROZI = os.environ.get("ROZI_BIN", "rozi")
 EXTENSION_ID = "codex-rozi-sessions"
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 # How long, in seconds, a new thread no pane can be seen showing waits for a Codex pane that does
 # not yet say which thread it shows: a client that has just started one names it within a poll.
 NEW_THREAD_GRACE = 10.0
@@ -44,6 +49,15 @@ TITLE_INTERVAL = 0.5
 CLIENT_PROGRAMS = {"codex", "codex-cli"}
 COMMAND_TIMEOUT = 5.0
 SOCKET_TIMEOUT = 5.0
+# How long to leave a thread ID Codex has not saved yet, such as a blank thread's, before looking it
+# up again under the same title.
+LOOKUP_RETRY = 15.0
+# How often to name an unchanged conversation to rozi again. rozi forgets it when Codex exits, which
+# a client restarted on the same thread between two polls would not show.
+NAME_REPEAT = 30.0
+# Saved threads are read newest first, this many at a time and at most this many times.
+SAVED_PAGE = 100
+SAVED_PAGES = 10
 # How long to wait for Codex to show the selected thread after `/resume`.
 CONFIRM_ATTEMPTS = 20
 CONFIRM_INTERVAL = 0.5
@@ -879,6 +893,64 @@ def request_ids(prompt: str) -> list[str]:
     return []
 
 
+def saved_thread_id(codex: str, prefix: str) -> str | None:
+    """The full ID of the one saved thread whose ID starts with `prefix`.
+
+    Asks a private `codex app-server` on stdin and stdout, which reads Codex's saved threads without
+    the background server and exits with its input. It never starts the background server."""
+    try:
+        process = subprocess.Popen(
+            [codex, "app-server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+    except OSError as error:
+        raise SessionsError(f"{codex}: {error}") from error
+    # Reads below block, so a server that never answers is ended from here.
+    deadline = threading.Timer(COMMAND_TIMEOUT, process.kill)
+    deadline.start()
+
+    def request(request_id: int, method: str, params: dict[str, object]) -> dict[str, Any]:
+        write_line(process.stdin, {"id": request_id, "method": method, "params": params})
+        for line in process.stdout or ():
+            reply = json.loads(line)
+            if isinstance(reply, dict) and reply.get("id") == request_id and "method" not in reply:
+                if "error" in reply:
+                    raise SessionsError(f"Codex {method} failed: {reply['error']}")
+                result = reply.get("result")
+                return result if isinstance(result, dict) else {}
+        raise SessionsError(f"codex app-server ended before answering {method}")
+
+    try:
+        client = {"name": EXTENSION_ID, "title": "rozi", "version": VERSION}
+        request(1, "initialize", {"clientInfo": client})
+        write_line(process.stdin, {"method": "initialized"})
+        matches: set[str] = set()
+        cursor = None
+        for page in range(SAVED_PAGES):
+            params = {"limit": SAVED_PAGE, "sortKey": "updated_at", "cursor": cursor}
+            result = request(page + 2, "thread/list", params)
+            data = result.get("data")
+            for item in data if isinstance(data, list) else []:
+                thread_id = text(item.get("id")) if isinstance(item, dict) else None
+                if thread_id and thread_id.startswith(prefix):
+                    matches.add(thread_id)
+            cursor = result.get("nextCursor")
+            if matches or not cursor:
+                break
+        return matches.pop() if len(matches) == 1 else None
+    except (OSError, ValueError) as error:
+        raise SessionsError(f"lost codex app-server: {error}") from error
+    finally:
+        deadline.cancel()
+        # Not closed gracefully: only reads were asked of it.
+        process.kill()
+        process.communicate()
+
+
 def latest_completed_turn(result: Any) -> str | None:
     turns = result.get("data", []) if isinstance(result, dict) else []
     if not turns or turns[0].get("status") != "completed" or turns[0].get("error"):
@@ -901,10 +973,11 @@ class Cli:
         self.settings = settings
         self.daemon = AppServer(settings)
 
-    def run(self, args: list[str]) -> str:
+    def run(self, args: list[str], environment: dict[str, str] | None = None) -> str:
         try:
             result = subprocess.run(
                 args,
+                env=environment,
                 text=True,
                 capture_output=True,
                 stdin=subprocess.DEVNULL,
@@ -923,6 +996,16 @@ class Cli:
 
     def final_response(self, thread_id: str, previous_turn: str | None = None) -> dict[str, object] | None:
         return self.daemon.final_response(thread_id, previous_turn)
+
+    def saved_thread_id(self, prefix: str) -> str | None:
+        return saved_thread_id(self.settings.codex, prefix)
+
+    def name_conversation(self, key: PaneKey, thread_id: str) -> None:
+        """Tell rozi which conversation a pane is in. Claims no state, which rozi keeps reading."""
+        self.run(
+            [ROZI, "agents", "report", "--agent", "codex", "--native-session", thread_id],
+            pane_environment(key),
+        )
 
     def panes(self) -> list[Pane]:
         return parse_panes(
@@ -1078,6 +1161,19 @@ def switch_confirmed(target: Thread, pane: Pane | None, threads: list[Thread]) -
     )
 
 
+def pane_environment(key: PaneKey) -> dict[str, str]:
+    """The environment that makes a rozi command speak for one pane. It names the pane's session
+    too, so the command reaches that session's pane whichever session is on screen."""
+    environment = os.environ.copy()
+    instance, pane_id = key
+    environment["ROZI_PANE"] = str(pane_id)
+    if instance:
+        environment["ROZI_SESSION_INSTANCE"] = instance
+    else:
+        environment.pop("ROZI_SESSION_INSTANCE", None)
+    return environment
+
+
 def write_line(stream: Any, value: object) -> None:
     stream.write(json.dumps(value, separators=(",", ":")) + "\n")
     stream.flush()
@@ -1087,6 +1183,17 @@ def write_line(stream: Any, value: object) -> None:
 class Publisher:
     token: int
     process: subprocess.Popen[str]
+
+
+@dataclass
+class OwnThread:
+    """The thread a pane's client runs itself, outside the background server."""
+
+    # The title names it was looked up under. A title that changes is worth another look at once.
+    names: frozenset[str]
+    thread_id: str | None
+    looked_up: float
+    named_at: float | None = None
 
 
 @dataclass
@@ -1162,21 +1269,14 @@ class SessionsService:
         self.responses: dict[str, dict[str, object]] = {}
         self.response_sequence = 0
         self.response_turns: dict[str, str] = {}
+        # The panes whose client runs its thread itself; see `name_own_threads`.
+        self.own: dict[PaneKey, OwnThread] = {}
         self.next_token = 1
         self.reported_error: str | None = None
 
     def start_publisher(self, key: PaneKey) -> Publisher:
         token = self.next_token
         self.next_token += 1
-        environment = os.environ.copy()
-        # These name the pane a publish stream belongs to, and it stays with that session's pane
-        # whichever session is on screen.
-        instance, pane_id = key
-        environment["ROZI_PANE"] = str(pane_id)
-        if instance:
-            environment["ROZI_SESSION_INSTANCE"] = instance
-        else:
-            environment.pop("ROZI_SESSION_INSTANCE", None)
         # `--kind agent`: each row is a Codex thread, so rozi's Agents tab and picker list it with the
         # other agents, not only among the Activity rows.
         process = subprocess.Popen(
@@ -1186,7 +1286,7 @@ class SessionsService:
             stderr=subprocess.DEVNULL,
             text=True,
             bufsize=1,
-            env=environment,
+            env=pane_environment(key),
         )
         publisher = Publisher(token=token, process=process)
         self.publishers[key] = publisher
@@ -1200,7 +1300,7 @@ class SessionsService:
             process.wait()
             self.messages.put(("closed", key, token))
 
-        threading.Thread(target=read, name=f"publish-{pane_id}", daemon=True).start()
+        threading.Thread(target=read, name=f"publish-{key[1]}", daemon=True).start()
         return publisher
 
     def stop_publisher(self, key: PaneKey) -> None:
@@ -1352,11 +1452,64 @@ class SessionsService:
         return True
 
     def poll_once(self) -> None:
+        failures = []
+        shared: list[Thread] = []
         try:
             self.poll()
-            self.report(None)
+            shared = list(self.known.values())
         except SessionsError as error:
-            self.report(str(error))
+            failures.append(str(error))
+        # Also without a background server, which is when clients run their threads themselves.
+        try:
+            self.name_own_threads(shared, time.monotonic())
+        except SessionsError as error:
+            failures.append(str(error))
+        # Both, so that having no background server does not hide why a conversation went unnamed.
+        self.report("\n".join(failures) or None)
+
+    def name_own_threads(self, shared: list[Thread], now: float) -> None:
+        """Tell rozi the conversation of each client that runs its thread itself.
+
+        Codex does so with `--no-daemon`, and with most `-c` overrides. Such a thread is in none of
+        the background server's lists, so it gets no row: its state is unknown here, and a row
+        would hide the one rozi reads from the pane. Only an ID in the title counts, since a name
+        may belong to several saved threads and a restore must not reopen the wrong one."""
+        clients: dict[PaneKey, tuple[str, frozenset[str]]] = {}
+        for pane in self.cli.panes():
+            prefixes = title_thread_ids(pane.title) if pane.runs_codex() else []
+            if len(prefixes) == 1 and not any(
+                thread.thread_id.startswith(prefixes[0]) for thread in shared
+            ):
+                clients[pane.key] = prefixes[0], frozenset(title_names(pane.title))
+        for key in set(self.own) - set(clients):
+            del self.own[key]
+        failure: SessionsError | None = None
+        for key, (prefix, names) in clients.items():
+            try:
+                self.name_own_thread(key, prefix, names, now)
+            except SessionsError as error:
+                # One pane's failure leaves the others' conversations to be named.
+                failure = failure or error
+        if failure is not None:
+            raise failure
+
+    def name_own_thread(
+        self, key: PaneKey, prefix: str, names: frozenset[str], now: float
+    ) -> None:
+        own = self.own.get(key)
+        known = own is not None and own.thread_id is not None and own.thread_id.startswith(prefix)
+        if not known:
+            if own is not None and own.names == names and now - own.looked_up < LOOKUP_RETRY:
+                return
+            own = self.own[key] = OwnThread(names=names, thread_id=None, looked_up=now)
+            own.thread_id = self.cli.saved_thread_id(prefix)
+        assert own is not None
+        if own.thread_id is None:
+            return
+        if own.named_at is None or now - own.named_at >= NAME_REPEAT:
+            # Before the call, so a rozi that refuses it is not asked at every poll.
+            own.named_at = now
+            self.cli.name_conversation(key, own.thread_id)
 
     def title_changed(self) -> bool:
         """Whether a Codex pane's title now names another thread than at the last look.

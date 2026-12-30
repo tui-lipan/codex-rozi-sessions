@@ -12,7 +12,7 @@ in. Selecting a row switches the client to that thread.
 
 - rozi 0.0.40 or newer, on the client and on every host you attach sessions on
 - Codex 0.160 or newer, with its background server (`codex app-server daemon`), which Codex starts
-  on its own unless you run it with `--no-daemon`
+  on its own unless something [keeps it off](#without-the-background-server)
 - Python 3 available as `python3`, and `codex`, on each host that runs Codex
 - Linux or macOS. See [Limits](#limits).
 
@@ -105,6 +105,20 @@ Codex hook plugin does not report for the threads listed here; their state comes
 as described above. A hook report that does reach the pane drives the row with the same
 `native_session`.
 
+### Without the background server
+
+Codex runs its threads inside the client, where nothing else can list them, when it is started with
+`--no-daemon` or with most `-c` overrides. Arch Linux's `openai-codex` package always passes one:
+its `/usr/bin/codex` adds `-c check_for_update_on_startup=false`
+([openai/codex#71730](https://github.com/openai/codex/issues/71730)). To use the background server
+there, set `check_for_update_on_startup = false` in Codex's `config.toml` and start
+`/usr/lib/openai-codex/bin/codex` instead.
+
+A pane with such a client lists no threads, but its conversation still comes back when rozi restores
+the session. The extension reads the thread ID from the title, asks Codex for the saved thread with
+that ID, and names it to rozi. This needs `thread-id` in Codex's `/title`, a thread with at least one
+prompt, and rozi 0.2.0 or newer.
+
 ## Switch threads
 
 Selecting a row focuses the pane, and then this extension switches the client to that thread. It
@@ -149,7 +163,8 @@ a thread no pane has shown is listed only in a pane whose directory contains it.
 
 - **Windows.** rozi cannot tell which program a pane runs there, so no pane is recognised as a
   Codex client.
-- **Clients run with `--no-daemon`** keep their threads to themselves; their panes list nothing.
+- **Clients outside the background server** keep their threads to themselves; their panes list
+  nothing. See [Without the background server](#without-the-background-server).
 - **The active row**, without `thread-id` in Codex's `/title`, comes from the thread name in the
   pane's title. A thread without a name yet, two threads with the same name, which Codex gives to
   threads started with similar prompts, or a `/title` setup that hides the thread name makes it
