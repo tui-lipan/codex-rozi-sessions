@@ -39,7 +39,7 @@ from typing import Any, Callable
 
 ROZI = os.environ.get("ROZI_BIN", "rozi")
 EXTENSION_ID = "codex-rozi-sessions"
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 # How long, in seconds, a new thread no pane can be seen showing waits for a Codex pane that does
 # not yet say which thread it shows: a client that has just started one names it within a poll.
 NEW_THREAD_GRACE = 10.0
@@ -850,11 +850,23 @@ class AppServer:
         turn_id = latest_completed_turn(result)
         if turn_id is None or turn_id == previous_turn:
             return None
-        for item in self.turn_items(thread_id, turn_id):
-            if (item.get("type") == "agentMessage" and item.get("phase") in {None, "final_answer"}
-                    and isinstance(item.get("text"), str)):
-                return semantic_response(item["text"], turn_id)
-        return None
+        response = None
+        ids = []
+        try:
+            for item in self.turn_items(thread_id, turn_id):
+                if (response is None and item.get("type") == "agentMessage"
+                        and item.get("phase") in {None, "final_answer"} and isinstance(item.get("text"), str)):
+                    response = semantic_response(item["text"], turn_id)
+                if item.get("type") == "userMessage":
+                    for part in item.get("content", []):
+                        if part.get("type") == "text" and isinstance(part.get("text"), str):
+                            ids.extend(request_ids(part["text"]))
+        except SessionsError:
+            if response is None:
+                raise
+        if response and ids:
+            response["read_requests"] = ids[:64]
+        return response
 
     def turn_items(self, thread_id: str, turn_id: str):
         """Page backwards, with a fixed traversal bound even for tool-heavy turns."""
@@ -868,6 +880,17 @@ class AppServer:
             cursor = page.get("nextCursor")
             if not cursor:
                 return
+
+
+def request_ids(prompt: str) -> list[str]:
+    header = prompt.partition("\n")[0]
+    request = re.fullmatch(r"Request (rq_[a-f0-9]{6})(?: (?:for |from ).*|, following rq_[a-f0-9]{6})?:", header)
+    if request:
+        return [request[1]]
+    frame = re.fullmatch(r"(?:Message(?: (?:for |from ).*)?|([0-9]+) messages) \(no reply needed\)((?: rq_[a-f0-9]{6})+)", header)
+    if frame and str(frame[2].count(" ")) == (frame[1] or "1"):
+        return frame[2].split()
+    return []
 
 
 def saved_thread_id(codex: str, prefix: str) -> str | None:
