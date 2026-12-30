@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import io
 import json
@@ -440,6 +441,9 @@ class ScreenTests(unittest.TestCase):
 
 
 class FakeCli:
+    def saved_thread_id(self, prefix):
+        return None
+
     def final_response(self, thread_id, previous_turn=None):
         return None
 
@@ -906,6 +910,132 @@ class ServiceTests(unittest.TestCase):
     def test_main_refuses_to_run_outside_rozi(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(cs.main(), 2)
+
+
+OWN_ID = "01a2c2b0-88ab-7482-bf2a-93512be6c5ea"
+OWN_TITLE = "⠋ Research | app | 01a2c2b0-88ab-7482-bf2a-93512..."
+
+
+class OwnThreadTests(unittest.TestCase):
+    """Clients that run their thread themselves, outside the background server."""
+
+    def make(self, panes, saved=OWN_ID, loaded=()):
+        lookups, named = [], []
+
+        class OwnCli(FakeCli):
+            def __init__(self):
+                super().__init__(list(loaded), [[]])
+                self.listed = panes
+
+            def panes(self):
+                return self.listed
+
+            def saved_thread_id(self, prefix):
+                lookups.append(prefix)
+                return saved
+
+            def name_conversation(self, key, thread_id):
+                named.append((key, thread_id))
+
+        service = cs.SessionsService(cs.Settings(), OwnCli())
+        return service, lookups, named
+
+    def test_a_thread_the_server_does_not_have_is_looked_up_once_and_named(self):
+        service, lookups, named = self.make([pane(title=OWN_TITLE)])
+        service.name_own_threads([], 0.0)
+        service.name_own_threads([], 2.0)
+        self.assertEqual(lookups, ["01a2c2b0-88ab-7482-bf2a-93512"])
+        self.assertEqual(named, [(k(3), OWN_ID)])
+        service.name_own_threads([], cs.NAME_REPEAT)
+        self.assertEqual((len(lookups), len(named)), (1, 2))
+
+    def test_a_missing_background_server_does_not_stop_it(self):
+        service, _, named = self.make([pane(title=OWN_TITLE)])
+
+        def missing():
+            raise cs.SessionsError("no socket")
+
+        service.cli.threads = missing
+        with contextlib.redirect_stderr(io.StringIO()):
+            service.poll_once()
+        self.assertEqual(named, [(k(3), OWN_ID)])
+        self.assertEqual(service.publishers, {})
+
+    def test_threads_in_the_background_server_are_left_to_their_rows(self):
+        service, lookups, named = self.make([pane(title=OWN_TITLE)])
+        service.name_own_threads([thread(OWN_ID)], 0.0)
+        self.assertEqual((lookups, named), ([], []))
+
+    def test_a_name_without_an_id_and_other_programs_name_nothing(self):
+        other = cs.Pane(pane_id=4, cwd="/", program="vim", agent=None, title=OWN_TITLE)
+        service, lookups, named = self.make([pane(title="Research | app"), other])
+        service.name_own_threads([], 0.0)
+        self.assertEqual((lookups, named), ([], []))
+
+    def test_an_unsaved_thread_is_retried_later_or_once_the_title_changes(self):
+        service, lookups, named = self.make([pane(title=OWN_TITLE)], saved=None)
+        service.name_own_threads([], 0.0)
+        service.name_own_threads([], 2.0)
+        self.assertEqual(len(lookups), 1)
+        service.cli.listed = [pane(title=OWN_TITLE.replace("Research", "Named"))]
+        service.name_own_threads([], 4.0)
+        self.assertEqual(len(lookups), 2)
+        service.name_own_threads([], 4.0 + cs.LOOKUP_RETRY)
+        self.assertEqual((len(lookups), named), (3, []))
+
+    def test_a_restarted_client_is_named_again(self):
+        service, _, named = self.make([pane(title=OWN_TITLE)])
+        service.name_own_threads([], 0.0)
+        service.cli.listed = []
+        service.name_own_threads([], 2.0)
+        service.cli.listed = [pane(title=OWN_TITLE)]
+        service.name_own_threads([], 4.0)
+        self.assertEqual(len(named), 2)
+
+    def test_the_pane_is_named_through_its_own_session(self):
+        environment = cs.pane_environment(("abc", 7))
+        self.assertEqual(
+            (environment["ROZI_PANE"], environment["ROZI_SESSION_INSTANCE"]), ("7", "abc")
+        )
+
+
+class SavedThreadTests(unittest.TestCase):
+    """The lookup against a stand-in `codex app-server` on stdio."""
+
+    def lookup(self, prefix, pages):
+        script = f"""#!{sys.executable}
+import json, sys
+pages = {pages!r}
+assert sys.argv[1:] == ["app-server"]
+for line in sys.stdin:
+    message = json.loads(line)
+    if message["method"] == "initialize":
+        result = {{}}
+    elif message["method"] == "thread/list":
+        page = int(message["params"]["cursor"] or 0)
+        after = str(page + 1) if page + 1 < len(pages) else None
+        result = {{"data": [{{"id": i}} for i in pages[page]], "nextCursor": after}}
+    else:
+        continue
+    print(json.dumps({{"method": "noise"}}))
+    print(json.dumps({{"id": message["id"], "result": result}}), flush=True)
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            program = Path(directory) / "codex"
+            program.write_text(script)
+            program.chmod(0o755)
+            return cs.saved_thread_id(str(program), prefix)
+
+    def test_a_prefix_is_found_on_a_later_page(self):
+        self.assertEqual(self.lookup("01a2c2b0-88ab", [["01b0"], [OWN_ID]]), OWN_ID)
+
+    def test_an_unknown_or_ambiguous_prefix_names_nothing(self):
+        self.assertIsNone(self.lookup("01a2c2b0-88ab", [["01b0"]]))
+        self.assertIsNone(self.lookup("01a2", [["01a2-1", "01a2-2"]]))
+
+    def test_a_missing_codex_is_an_error(self):
+        with self.assertRaises(cs.SessionsError):
+            cs.saved_thread_id("/nonexistent/codex", "01a2")
 
 
 class FakeDaemon:
